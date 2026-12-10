@@ -9,14 +9,34 @@ import html as htmlmod
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
 
+# Windows: aktifkan ANSI escape (terminal lama) dan paksa UTF-8 supaya simbol tampil benar
+if os.name == "nt":
+    os.system("")
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 DEBUG = bool(os.environ.get("DEBUG"))
+IS_TERMUX = "com.termux" in os.environ.get("PREFIX", "")
+# Player: mpv (default), mpv-android / vlc (Termux). Bisa diubah lewat env OTAKU_PLAYER.
+PLAYER = os.environ.get("OTAKU_PLAYER") or ("mpv-android" if IS_TERMUX else "mpv")
+TMP = tempfile.gettempdir()
+
+
+def tmp(name):
+    return os.path.join(TMP, name)
+
 
 BASE = "https://otakudesu.blog"  # ganti jika domain berubah
 AJAX = f"{BASE}/wp-admin/admin-ajax.php"
@@ -47,7 +67,7 @@ def pick(items, prompt):
     inp = "\n".join(f"{i}\t{label}" for i, (label, _) in enumerate(items))
     p = subprocess.run(
         ["fzf", "--delimiter=\t", "--with-nth=2", "--prompt", f"{prompt}> "],
-        input=inp, text=True, capture_output=True,
+        input=inp, encoding="utf-8", capture_output=True,
     )
     if p.returncode != 0:
         return None
@@ -232,15 +252,15 @@ def blogger_rpc(embed_url, referer):
     if DEBUG:
         print(f"  [blogger-rpc] status={r.status_code} len={len(r.text)} "
               f"sid={'ya' if sid else 'tidak'} bl={'ya' if bl else 'tidak'}")
-        with open("/tmp/blogger-rpc.txt", "w") as f:
+        with open(tmp("blogger-rpc.txt"), "w", encoding="utf-8") as f:
             f.write(r.text)
-        with open("/tmp/blogger-page.html", "w") as f:
+        with open(tmp("blogger-page.html"), "w", encoding="utf-8") as f:
             f.write(page)
 
     urls = parse_blogger_rpc(r.text)
     if not urls:
         print("  [!] URL video tidak ada di respons RPC Blogger "
-              "(DEBUG=1 lalu cek /tmp/blogger-rpc.txt)")
+              f"(DEBUG=1 lalu cek {tmp('blogger-rpc.txt')})")
         return None
     if DEBUG:
         print("  [blogger-rpc] ditemukan:", len(urls), "url")
@@ -255,10 +275,10 @@ def extract_video(iframe_src, referer):
     r = sess.get(iframe_src, headers={"Referer": referer}, timeout=15)
     text = r.text
     host = urlparse(iframe_src).netloc
-    dump = f"/tmp/embed-{host}.html"
+    dump = tmp(f"embed-{host}.html")
     if DEBUG:
         print(f"  [embed] host={host} status={r.status_code} len={len(text)}")
-        with open(dump, "w") as f:
+        with open(dump, "w", encoding="utf-8") as f:
             f.write(text)
     soup = BeautifulSoup(text, "html.parser")
 
@@ -293,7 +313,7 @@ def extract_video(iframe_src, referer):
     # 3. JS ter-pack (vidhide, dll)
     for unpacked in unpack_all(text):
         if DEBUG:
-            with open("/tmp/unpacked.js", "w") as f:
+            with open(tmp("unpacked.js"), "w", encoding="utf-8") as f:
                 f.write(unpacked)
         u = find_stream(unpacked, iframe_src)
         if u:
@@ -316,7 +336,7 @@ def blogger_streams(embed_url, referer):
     html = r.text
     if DEBUG:
         print(f"  [embed] status={r.status_code} len={len(html)}")
-        with open("/tmp/blogger.html", "w") as f:
+        with open(tmp("blogger.html"), "w", encoding="utf-8") as f:
             f.write(html)
 
     streams = []
@@ -368,7 +388,7 @@ def stream_url(ep_url):
     if not iframe:
         print("  [!] daftar mirror dan iframe tidak ditemukan")
         if DEBUG:
-            with open("/tmp/episode.html", "w") as f:
+            with open(tmp("episode.html"), "w", encoding="utf-8") as f:
                 f.write(str(soup))
         return None
 
@@ -402,7 +422,26 @@ def probe(url, referer):
         print(f"  [probe] python gagal: {e}")
 
 
+def play_android(url):
+    """Termux: buka link di aplikasi mpv-android atau VLC lewat intent."""
+    cmd = ["am", "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", url]
+    if PLAYER == "vlc":
+        cmd += ["-t", "video/*", "-n",
+                "org.videolan.vlc/org.videolan.vlc.gui.video.VideoPlayerActivity"]
+    else:
+        cmd += ["-n", "is.xyz.mpv/.MPVActivity"]
+    subprocess.run(cmd, stdout=subprocess.DEVNULL)
+    print(f"  dibuka di {PLAYER}. Tekan Enter di sini setelah selesai menonton.")
+    try:
+        input()
+    except EOFError:
+        pass
+
+
 def play(url, referer=None):
+    if PLAYER in ("mpv-android", "vlc"):
+        return play_android(url)
+
     direct = (re.search(r"\.(mp4|m3u8|webm|mkv)(\?|$)", url)
               or "googlevideo.com/videoplayback" in url)
     cmd = ["mpv", f"--user-agent={UA['User-Agent']}"]
@@ -415,13 +454,21 @@ def play(url, referer=None):
     subprocess.run(cmd + [url])
 
 
+def check_deps():
+    needed = ["fzf"] + ([] if PLAYER in ("mpv-android", "vlc") else ["mpv"])
+    missing = [t for t in needed if not shutil.which(t)]
+    if missing:
+        print(f"  [!] belum terpasang: {', '.join(missing)}. Lihat README.md bagian Instalasi.")
+        sys.exit(1)
+
+
 # ---------------------------------------------------------------- banner
 BANNER = r"""
-  ___   _           _               ____  _  _
- / _ \ | |_   __ _ | | __ _   _    / ___|| |(_)
-| | | || __| / _` || |/ /| | | |  | |    | || |
-| |_| || |_ | (_| ||   < | |_| |  | |___ | || |
- \___/  \__| \__,_||_|\_\ \__,_|   \____||_||_|
+  ___   _           _             ____  _  _
+ / _ \ | |_   __ _ | | __ _   _  / ___|| |(_)
+| | | || __| / _` || |/ /| | | || |    | || |
+| |_| || |_ | (_| ||   < | |_| || |___ | || |
+ \___/  \__| \__,_||_|\_\ \__,_| \____||_||_|
 """
 
 
@@ -437,7 +484,7 @@ def show_banner():
         return
     clear_screen()
     print(f"\033[1;36m{BANNER}\033[0m")
-    print("\033[3m  Anime Sub-Indonesia By-Achyar | Scraping - Otakudesu \033[0m\n")
+    print("\033[2m  nonton anime dari terminal · powered by otakudesu\033[0m\n")
 
 
 # ---------------------------------------------------------------- main
@@ -494,6 +541,7 @@ def play_loop(eps, idx):
 
 
 def main():
+    check_deps()
     query = " ".join(sys.argv[1:])
 
     while True:  # level 1: pencarian
