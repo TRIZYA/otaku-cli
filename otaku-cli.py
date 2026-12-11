@@ -4,8 +4,10 @@
 Dependensi: requests, beautifulsoup4, fzf, mpv
 Debug     : DEBUG=1 python3 otaku-cli.py
 """
+import atexit
 import base64
 import html as htmlmod
+import http.server
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import requests
@@ -109,6 +112,11 @@ def ajax(data, referer):
     return r.json()
 
 
+# Mirror yang halaman embed-nya hanya kerangka JS (video dimuat lewat API): masih dicoba,
+# tapi ditaruh paling bawah dan diberi label.
+SOFT_UNSUPPORTED = ("odvid",)
+
+
 def list_mirrors(soup):
     items = []
     for ul in soup.select("div.mirrorstream ul"):
@@ -117,14 +125,18 @@ def list_mirrors(soup):
         for a in ul.select("li a[data-content]"):
             name = a.get_text(strip=True)
             label = f"{q} · {name}"
-            if "mega" in name.lower():
+            low = name.lower()
+            if "mega" in low:
                 label += "  (tidak didukung)"
+            elif any(h in low for h in SOFT_UNSUPPORTED):
+                label += "  (belum didukung)"
             items.append((label, (q, a["data-content"], name)))
 
     def sort_key(item):
         digits = re.sub(r"\D", "", item[1][0])
-        is_mega = "mega" in item[1][2].lower()
-        return (is_mega, -(int(digits) if digits else 0))
+        low = item[1][2].lower()
+        bad = "mega" in low or any(h in low for h in SOFT_UNSUPPORTED)
+        return (bad, -(int(digits) if digits else 0))
 
     items.sort(key=sort_key)
     return items
@@ -356,6 +368,10 @@ def extract_video(iframe_src, referer, depth=0):
         return u
 
     hint = re.search(r"just a moment|captcha|cloudflare|access denied", text, re.I)
+    spa = (soup.body is not None and not soup.body.get_text(strip=True)
+           and soup.find("script", attrs={"type": "module"}))
+    if spa:
+        print("  [i] halaman ini hanya kerangka JS (video dimuat lewat API oleh JavaScript)")
     print(f"  [!] URL video tidak ditemukan di embed host={host} "
           f"status={r.status_code} len={len(text)} packed={len(blocks)}"
           f"{' (halaman anti-bot?)' if hint else ''}")
@@ -392,6 +408,26 @@ def blogger_streams(embed_url, referer):
     return streams
 
 
+def ytdlp_url(page_url, referer):
+    """Cadangan: minta yt-dlp mengekstrak link langsung dari halaman embed."""
+    if not shutil.which("yt-dlp"):
+        return None
+    print("  mencoba yt-dlp...")
+    try:
+        p = subprocess.run(
+            ["yt-dlp", "-g", "--no-warnings", "--referer", referer, page_url],
+            capture_output=True, encoding="utf-8", timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return None
+    lines = [l for l in p.stdout.splitlines() if l.startswith("http")]
+    if p.returncode != 0 or not lines:
+        if DEBUG:
+            print("  [yt-dlp]", (p.stderr or "").strip()[-300:])
+        return None
+    return lines[0]
+
+
 def stream_url(ep_url):
     soup = get_soup(ep_url)
     mirrors = list_mirrors(soup)
@@ -411,11 +447,12 @@ def stream_url(ep_url):
             return None
         if DEBUG:
             print("  [iframe]", iframe[:120])
-        video = extract_video(iframe, ep_url)
+        p = urlparse(iframe)
+        origin = f"{p.scheme}://{p.netloc}/"
+        video = extract_video(iframe, ep_url) or ytdlp_url(iframe, ep_url)
         if not video:
             return None
-        p = urlparse(iframe)
-        return video, f"{p.scheme}://{p.netloc}/"
+        return video, origin
 
     # fallback: iframe langsung di halaman episode
     iframe = soup.select_one("div.responsive-embed-stream iframe, #pembed iframe")
@@ -443,20 +480,121 @@ def stream_url(ep_url):
 
 # ---------------------------------------------------------------- player
 def probe(url, referer):
-    """Mode DEBUG: cek dari Python apakah URL bisa diakses (status 200/206 = oke)."""
+    """Mode DEBUG: cek dari Python apakah URL benar-benar mengembalikan video."""
     try:
-        h = {"Range": "bytes=0-1"}
-        if referer:
+        h = {"Range": "bytes=0-1023"}
+        if referer and "googlevideo.com" not in url:
             h["Referer"] = referer
         r = sess.get(url, headers=h, stream=True, timeout=15)
-        print(f"  [probe] python status={r.status_code}")
+        head = next(r.iter_content(1024), b"")
         r.close()
+        if head[4:8] == b"ftyp":
+            kind = "mp4 (valid)"
+        elif head.lstrip().startswith(b"#EXTM3U"):
+            kind = "playlist HLS (valid)"
+        elif head.lstrip()[:1] == b"<":
+            kind = "HTML (BUKAN video, kemungkinan halaman error)"
+        else:
+            kind = f"tidak dikenal ({head[:8]!r})"
+        host = urlparse(url).netloc
+        ipm = re.search(r"[?&]ip=([^&]+)", url)
+        print(f"  [probe] status={r.status_code} type={r.headers.get('Content-Type')} "
+              f"isi={kind} host={host}"
+              + (f" ip_terikat={ipm.group(1)}" if ipm else ""))
     except requests.RequestException as e:
         print(f"  [probe] python gagal: {e}")
 
 
-def play_android(url):
-    """Termux: buka link di aplikasi mpv-android atau VLC lewat intent."""
+class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+    """Proxy lokal 127.0.0.1: meneruskan request (termasuk Range) ke URL asli memakai
+    Python, jadi IP/User-Agent/Referer sama dengan saat link diambil."""
+    protocol_version = "HTTP/1.1"
+    target = ""
+    referer = None
+
+    def _forward(self, head_only=False):
+        headers = dict(UA)
+        if self.headers.get("Range"):
+            headers["Range"] = self.headers["Range"]
+        if self.referer:
+            headers["Referer"] = self.referer
+        try:
+            r = requests.get(self.target, headers=headers, stream=True, timeout=20)
+        except requests.RequestException:
+            self.send_error(502)
+            return
+        try:
+            self.send_response(r.status_code)
+            for k in ("Content-Type", "Content-Length", "Content-Range"):
+                if k in r.headers:
+                    self.send_header(k, r.headers[k])
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                for chunk in r.iter_content(65536):
+                    self.wfile.write(chunk)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            r.close()
+
+    def do_GET(self):
+        self._forward()
+
+    def do_HEAD(self):
+        self._forward(head_only=True)
+
+    def log_message(self, *args):
+        pass
+
+
+class _QuietServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request, client_address):
+        pass  # pemutar sering memutus koneksi di tengah jalan; abaikan
+
+
+def start_proxy(url, referer):
+    handler = type("Handler", (_ProxyHandler,), {"target": url, "referer": referer})
+    srv = _QuietServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}/video.mp4"
+
+
+_active_proxy = None
+
+
+def stop_proxy():
+    global _active_proxy
+    if _active_proxy:
+        try:
+            _active_proxy.shutdown()
+            _active_proxy.server_close()
+        except OSError:
+            pass
+        _active_proxy = None
+
+
+atexit.register(stop_proxy)
+
+
+def play_android(url, referer=None):
+    """Termux: buka link di aplikasi mpv-android atau VLC lewat intent.
+
+    File langsung (googlevideo/mp4) dilewatkan proxy lokal supaya IP dan header-nya
+    sama dengan Python. Matikan dengan OTAKU_PROXY=0."""
+    global _active_proxy
+    stop_proxy()  # matikan proxy dari pemutaran sebelumnya
+    if "googlevideo.com" in url:
+        referer = None
+    is_hls = re.search(r"\.m3u8|master\.txt", url)
+    if os.environ.get("OTAKU_PROXY", "1") != "0" and not is_hls:
+        _active_proxy, url = start_proxy(url, referer)
+        if DEBUG:
+            print(f"  [proxy] {url}")
+
     cmd = ["am", "start", "--user", "0", "-a", "android.intent.action.VIEW", "-d", url]
     if PLAYER == "vlc":
         cmd += ["-t", "video/*", "-n",
@@ -464,16 +602,13 @@ def play_android(url):
     else:
         cmd += ["-n", "is.xyz.mpv/.MPVActivity"]
     subprocess.run(cmd, stdout=subprocess.DEVNULL)
-    print(f"  dibuka di {PLAYER}. Tekan Enter di sini setelah selesai menonton.")
-    try:
-        input()
-    except EOFError:
-        pass
+    print(f"  dibuka di {PLAYER}")
+    # proxy tetap hidup selama video diputar; mati otomatis saat putar berikutnya / keluar
 
 
 def play(url, referer=None):
     if PLAYER in ("mpv-android", "vlc"):
-        return play_android(url)
+        return play_android(url, referer)
 
     direct = (re.search(r"\.(mp4|m3u8|webm|mkv)(\?|$)|master\.txt", url)
               or "googlevideo.com/videoplayback" in url)
@@ -497,11 +632,11 @@ def check_deps():
 
 # ---------------------------------------------------------------- banner
 BANNER = r"""
-  ___   _           _             ____  _  _
- / _ \ | |_   __ _ | | __ _   _  / ___|| |(_)
-| | | || __| / _` || |/ /| | | || |    | || |
-| |_| || |_ | (_| ||   < | |_| || |___ | || |
- \___/  \__| \__,_||_|\_\ \__,_| \____||_||_|
+  ___   _           _               ____  _  _
+ / _ \ | |_   __ _ | | __ _   _    / ___|| |(_)
+| | | || __| / _` || |/ /| | | |  | |    | || |
+| |_| || |_ | (_| ||   < | |_| |  | |___ | || |
+ \___/  \__| \__,_||_|\_\ \__,_|   \____||_||_|
 """
 
 
@@ -517,7 +652,7 @@ def show_banner():
         return
     clear_screen()
     print(f"\033[1;36m{BANNER}\033[0m")
-    print("\033[2m  nonton anime dari terminal · powered by otakudesu\033[0m\n")
+    print("\033[3m  Anime Sub-Indonesia By-Achyar | Scraping - Otakudesu \033[0m\n")
 
 
 # ---------------------------------------------------------------- main
