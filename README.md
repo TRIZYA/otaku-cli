@@ -4,6 +4,10 @@ Nonton anime subtitle Indonesia dari terminal, mirip [ani-cli](https://github.co
 
 Alur: **cari anime → pilih judul → pilih episode → pilih kualitas/mirror → putar**.
 
+## Disclaimer
+
+Proyek ini dibuat **hanya untuk pembelajaran** (belajar web scraping, otomasi CLI, dan pemrosesan data). Untuk menonton anime, **disarankan menonton lewat situs atau layanan resminya** agar mendukung kreator dan industri anime. Pengembang tidak menyimpan atau menyediakan konten apa pun; seluruh konten berasal dari situs pihak ketiga dan menjadi tanggung jawab penggunanya.
+
 ## Kebutuhan
 
 | Kebutuhan | Fungsi |
@@ -233,7 +237,7 @@ Status ini berdasarkan percobaan selama pengembangan dan bisa berubah kapan saja
 | Mirror | Status |
 |---|---|
 | Blogger / Ondesu (googlevideo) | didukung lewat RPC Blogger |
-| Vidhide | didukung lewat pembongkaran JS ter-pack |
+| Vidhide / odvidhide | **belum didukung**: player-nya terenkripsi dan memeriksa klien non-browser |
 | Filedon, archive.org | didukung bila halaman embed memuat link video |
 | Mega | **tidak didukung** (dekripsi dilakukan di browser) |
 
@@ -264,7 +268,3 @@ $env:DEBUG = 1; python otaku-cli.py   # PowerShell
 | Cloudflare / 403 saat scraping | coba `pip install cloudscraper` dan ganti `requests.Session()` dengan `cloudscraper.create_scraper()` |
 
 Situs sumber sering berubah, jadi skrip ini bisa berhenti bekerja sewaktu-waktu dan perlu penyesuaian selector.
-
-## Disclaimer
-
-Proyek ini dibuat **hanya untuk pembelajaran** (belajar web scraping, otomasi CLI, dan pemrosesan data). Untuk menonton anime, **disarankan menonton lewat situs atau layanan resminya** agar mendukung kreator dan industri anime. Pengembang tidak menyimpan atau menyediakan konten apa pun; seluruh konten berasal dari situs pihak ketiga dan menjadi tanggung jawab penggunanya.

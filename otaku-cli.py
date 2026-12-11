@@ -112,9 +112,9 @@ def ajax(data, referer):
     return r.json()
 
 
-# Mirror yang halaman embed-nya hanya kerangka JS (video dimuat lewat API): masih dicoba,
-# tapi ditaruh paling bawah dan diberi label.
-SOFT_UNSUPPORTED = ("odvid",)
+# Mirror yang tidak bisa diambil dengan scraping biasa (player SPA terenkripsi dengan
+# pemeriksaan anti-bot, mis. Vidhide): masih bisa dicoba, tapi ditaruh paling bawah dan diberi label.
+SOFT_UNSUPPORTED = ("vidhide", "vidhigh")
 
 
 def list_mirrors(soup):
@@ -290,6 +290,44 @@ def blogger_rpc(embed_url, referer):
     return urls[0]
 
 
+def spa_stream(page_url):
+    """Player SPA (vidhigh-play.com dkk): kode video ada di URL akhir, link playlist
+    diminta JS ke endpoint /api/stream?s=<kode>. Return (url_playlist, referer) atau None."""
+    pu = urlparse(page_url)
+    code = pu.path.strip("/").split("/")[-1]
+    origin = f"{pu.scheme}://{pu.netloc}"
+    if not code:
+        return None
+    headers = {"Referer": page_url, "Origin": origin, "Accept": "*/*"}
+    for path in (f"/api/stream?s={code}", f"/stream?s={code}"):
+        try:
+            r = sess.get(origin + path, headers=headers, timeout=15)
+        except requests.RequestException as e:
+            if DEBUG:
+                print(f"  [spa] {path.split('?')[0]} gagal: {e}")
+            continue
+        if DEBUG:
+            print(f"  [spa] GET {path.split('?')[0]} status={r.status_code} len={len(r.text)}")
+            save_debug(tmp("spa-stream.txt"), r.text)
+        if r.status_code != 200:
+            continue
+        found = find_stream(r.text, page_url)
+        if found:
+            return found, page_url
+        try:
+            data = r.json()
+        except ValueError:
+            data = None
+        keys = list(data.keys()) if isinstance(data, dict) else type(data).__name__
+        print(f"  [spa] respons {path.split('?')[0]} tidak memuat URL playlist langsung; "
+              f"kolom: {keys}")
+        if len(r.text) < 1500:
+            print("      isi respons (hapus token sebelum dibagikan):")
+            print("      " + r.text.strip().replace("\n", "\n      "))
+        return None
+    return None
+
+
 def extract_video(iframe_src, referer, depth=0):
     pu = urlparse(iframe_src)
     if pu.netloc.endswith("blogger.com") and pu.path.startswith("/video.g"):
@@ -301,6 +339,8 @@ def extract_video(iframe_src, referer, depth=0):
     dump = tmp(f"embed-{host}.html")
     if DEBUG:
         print(f"  [embed] host={host} status={r.status_code} len={len(text)}")
+        if r.url != iframe_src:
+            print(f"  [embed] redirect -> {urlparse(r.url).netloc}{urlparse(r.url).path}")
         save_debug(dump, text)
     soup = BeautifulSoup(text, "html.parser")
 
@@ -371,6 +411,9 @@ def extract_video(iframe_src, referer, depth=0):
     spa = (soup.body is not None and not soup.body.get_text(strip=True)
            and soup.find("script", attrs={"type": "module"}))
     if spa:
+        res = spa_stream(r.url)
+        if res:
+            return res
         print("  [i] halaman ini hanya kerangka JS (video dimuat lewat API oleh JavaScript)")
     print(f"  [!] URL video tidak ditemukan di embed host={host} "
           f"status={r.status_code} len={len(text)} packed={len(blocks)}"
@@ -452,6 +495,8 @@ def stream_url(ep_url):
         video = extract_video(iframe, ep_url) or ytdlp_url(iframe, ep_url)
         if not video:
             return None
+        if isinstance(video, tuple):  # (url, referer) khusus dari extractor tertentu
+            return video
         return video, origin
 
     # fallback: iframe langsung di halaman episode
