@@ -38,6 +38,14 @@ def tmp(name):
     return os.path.join(TMP, name)
 
 
+def save_debug(path, content):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+    except OSError as e:
+        print(f"  [debug] gagal menulis {path}: {e}")
+
+
 BASE = "https://otakudesu.blog"  # ganti jika domain berubah
 AJAX = f"{BASE}/wp-admin/admin-ajax.php"
 # Nilai action ini bisa berubah. Cek di DevTools > Network > Fetch/XHR saat klik mirror.
@@ -177,14 +185,19 @@ def unpack_all(text):
 
 
 STREAM_RE = re.compile(
-    r"""["'](https?://[^"']+?\.(?:m3u8|mp4)[^"']*|/[^"']+?\.(?:m3u8|mp4)[^"']*)["']"""
+    r"""["'](https?://[^"']+?\.(?:m3u8|mp4|txt)(?:\?[^"']*)?|/[^"']+?\.(?:m3u8|mp4|txt)(?:\?[^"']*)?)["']"""
 )
 
 
 def find_stream(text, base):
     t = text.replace("\\/", "/").replace("\\u0026", "&")
-    cands = [urljoin(base, c) for c in STREAM_RE.findall(t)]
-    cands.sort(key=lambda u: ".m3u8" not in u)  # utamakan HLS
+    cands = []
+    for c in STREAM_RE.findall(t):
+        path = c.split("?")[0]
+        if path.endswith(".txt") and "master" not in path:
+            continue  # .txt hanya diterima kalau master playlist HLS
+        cands.append(urljoin(base, c))
+    cands.sort(key=lambda u: (".m3u8" not in u, "master" not in u))  # utamakan HLS
     return cands[0] if cands else None
 
 
@@ -252,10 +265,8 @@ def blogger_rpc(embed_url, referer):
     if DEBUG:
         print(f"  [blogger-rpc] status={r.status_code} len={len(r.text)} "
               f"sid={'ya' if sid else 'tidak'} bl={'ya' if bl else 'tidak'}")
-        with open(tmp("blogger-rpc.txt"), "w", encoding="utf-8") as f:
-            f.write(r.text)
-        with open(tmp("blogger-page.html"), "w", encoding="utf-8") as f:
-            f.write(page)
+        save_debug(tmp("blogger-rpc.txt"), r.text)
+        save_debug(tmp("blogger-page.html"), page)
 
     urls = parse_blogger_rpc(r.text)
     if not urls:
@@ -267,7 +278,7 @@ def blogger_rpc(embed_url, referer):
     return urls[0]
 
 
-def extract_video(iframe_src, referer):
+def extract_video(iframe_src, referer, depth=0):
     pu = urlparse(iframe_src)
     if pu.netloc.endswith("blogger.com") and pu.path.startswith("/video.g"):
         return blogger_rpc(iframe_src, referer)
@@ -278,15 +289,30 @@ def extract_video(iframe_src, referer):
     dump = tmp(f"embed-{host}.html")
     if DEBUG:
         print(f"  [embed] host={host} status={r.status_code} len={len(text)}")
-        with open(dump, "w", encoding="utf-8") as f:
-            f.write(text)
+        save_debug(dump, text)
     soup = BeautifulSoup(text, "html.parser")
 
-    # 0. halaman pembungkus yang meng-iframe Blogger
-    for fr in soup.select("iframe[src]"):
-        inner = urljoin(iframe_src, fr["src"])
+    # 0. halaman pembungkus: ikuti iframe / redirect (maks 2 tingkat)
+    nxt = [urljoin(iframe_src, fr["src"]) for fr in soup.select("iframe[src]")]
+    meta = soup.find("meta", attrs={"http-equiv": re.compile("refresh", re.I)})
+    if meta and "url=" in meta.get("content", "").lower():
+        target = re.split(r"url=", meta["content"], flags=re.I)[1].strip(" '\"")
+        nxt.append(urljoin(iframe_src, target))
+    for m in re.finditer(
+            r"""(?:window\.|top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']""", text):
+        nxt.append(urljoin(iframe_src, m.group(1)))
+
+    for inner in nxt:
+        if inner.startswith(("about:", "javascript:")):
+            continue
         if "blogger.com/video.g" in inner:
             return blogger_rpc(inner, iframe_src)
+        if depth < 2 and inner != iframe_src:
+            if DEBUG:
+                print(f"  [embed] ikuti -> {urlparse(inner).netloc}")
+            found = extract_video(inner, iframe_src, depth + 1)
+            if found:
+                return found
 
     # 1. tag <video>/<source>
     tag = soup.select_one("video[src], video source[src]")
@@ -311,10 +337,10 @@ def extract_video(iframe_src, referer):
             pass
 
     # 3. JS ter-pack (vidhide, dll)
-    for unpacked in unpack_all(text):
+    blocks = unpack_all(text)
+    for unpacked in blocks:
         if DEBUG:
-            with open(tmp("unpacked.js"), "w", encoding="utf-8") as f:
-                f.write(unpacked)
+            save_debug(tmp("unpacked.js"), unpacked)
         u = find_stream(unpacked, iframe_src)
         if u:
             return u
@@ -325,9 +351,18 @@ def extract_video(iframe_src, referer):
     m = VIDEO_RE.search(norm)
     if m:
         return m.group(0)
+    u = find_stream(norm, iframe_src)
+    if u:
+        return u
 
+    hint = re.search(r"just a moment|captcha|cloudflare|access denied", text, re.I)
     print(f"  [!] URL video tidak ditemukan di embed host={host} "
-          f"status={r.status_code} (jalankan dengan DEBUG=1, lalu cek {dump})")
+          f"status={r.status_code} len={len(text)} packed={len(blocks)}"
+          f"{' (halaman anti-bot?)' if hint else ''}")
+    print(f"      jalankan dengan DEBUG=1, lalu cek {dump}")
+    if len(text) < 3000:
+        print("      isi halaman (hapus token/id sebelum dibagikan):")
+        print("      " + text.strip().replace("\n", "\n      "))
     return None
 
 
@@ -336,8 +371,7 @@ def blogger_streams(embed_url, referer):
     html = r.text
     if DEBUG:
         print(f"  [embed] status={r.status_code} len={len(html)}")
-        with open(tmp("blogger.html"), "w", encoding="utf-8") as f:
-            f.write(html)
+        save_debug(tmp("blogger.html"), html)
 
     streams = []
     i = html.find("VIDEO_CONFIG")
@@ -388,8 +422,7 @@ def stream_url(ep_url):
     if not iframe:
         print("  [!] daftar mirror dan iframe tidak ditemukan")
         if DEBUG:
-            with open(tmp("episode.html"), "w", encoding="utf-8") as f:
-                f.write(str(soup))
+            save_debug(tmp("episode.html"), str(soup))
         return None
 
     src = iframe["src"]
@@ -442,7 +475,7 @@ def play(url, referer=None):
     if PLAYER in ("mpv-android", "vlc"):
         return play_android(url)
 
-    direct = (re.search(r"\.(mp4|m3u8|webm|mkv)(\?|$)", url)
+    direct = (re.search(r"\.(mp4|m3u8|webm|mkv)(\?|$)|master\.txt", url)
               or "googlevideo.com/videoplayback" in url)
     cmd = ["mpv", f"--user-agent={UA['User-Agent']}"]
     if "googlevideo.com" in url:
